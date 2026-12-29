@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Monitor CPU, GPU, memory and disk usage on macOS."""
+
+import argparse
+import ctypes as ct
+import curses
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+from typing import NamedTuple, Optional
+
+MIB = 1 << 20
+GIB = 1 << 30
+HOST_CPU_LOAD_INFO = 3
+RUSAGE_INFO_V0 = 0
+PRESSURE = {"1": "normal", "2": "elevated", "4": "critical"}
+
+
+def read(*command, optional=False):
+    try:
+        return subprocess.check_output(
+            command, text=True, errors="replace", stderr=subprocess.DEVNULL,
+            env=dict(os.environ, LC_ALL="C"), timeout=2,
+        ).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        if optional:
+            return ""
+        raise OSError(f"cannot read statistics from {Path(command[0]).name}") from exc
+
+
+def sysctl(key, optional=False):
+    return read("/usr/sbin/sysctl", "-n", key, optional=optional)
+
+
+class Usage(ct.Structure):
+    """Darwin rusage_info_v0 (sys/resource.h). Times are Mach ticks."""
+
+    _fields_ = [("uuid", ct.c_ubyte * 16)] + [
+        (name, ct.c_uint64) for name in (
+            "user", "system", "idle_wakeups", "interrupt_wakeups", "pageins",
+            "wired", "resident", "footprint", "start", "exit",
+        )
+    ]
+
+
+class Process(NamedTuple):
+    pid: int
+    name: str
+    cpu: float
+    memory: int
+    rss: bool
+
+
+@dataclass
+class Sample:
+    clock: str
+    user: float
+    system: float
+    gpu: dict[str, int]
+    ram: int
+    pressure: str
+    swap: Optional[float]
+    swap_in: float
+    swap_out: float
+    disk_free: int
+    disk_size: int
+    processes: list[Process]
+
+
+def vm_stats():
+    text = read("/usr/bin/vm_stat")
+    match = re.search(r"page size of (\d+)", text)
+    if not match:
+        raise OSError("vm_stat did not report the page size")
+    page = int(match[1])
+    counts = re.findall(r"^([\w -]+):\s+(\d+)", text, re.M)
+    values = {key: int(n) * page for key, n in counts}
+    for key in ("Anonymous pages", "Pages purgeable", "Pages wired down",
+                "Pages occupied by compressor", "Swapins", "Swapouts"):
+        if key not in values:
+            raise OSError(f"vm_stat did not report {key.lower()}")
+    return values
+
+
+def gpu_stats():
+    text = read("/usr/sbin/ioreg", "-r", "-d", "1", "-c", "AGXAccelerator", optional=True)
+    return {key: int(n) for key, n in re.findall(r'"(\w+) Utilization %"\s*=\s*(\d+)', text)}
+
+
+class Sampler:
+    def __init__(self):
+        self.chip = sysctl("machdep.cpu.brand_string", optional=True) or "Mac"
+        self.cores = os.cpu_count() or 1
+        self.capacity = int(sysctl("hw.memsize"))
+        self.lib = ct.CDLL(None)
+        self.lib.mach_absolute_time.restype = ct.c_uint64
+        self.host = self.lib.mach_host_self()
+        self.usage = ct.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage
+        self.usage.argtypes = (ct.c_int, ct.c_int, ct.POINTER(Usage))
+        self.previous = {}
+        self.last_ticks = self.lib.mach_absolute_time()
+        self.processes()
+        self.ticks = self.cpu_ticks()
+        self.vm = vm_stats()
+        self.when = time.monotonic()
+
+    def cpu_ticks(self):
+        # HOST_CPU_LOAD_INFO returns user, system, idle and nice, in that order.
+        ticks = (ct.c_uint32 * 4)()
+        count = ct.c_uint32(len(ticks))
+        if self.lib.host_statistics(self.host, HOST_CPU_LOAD_INFO, ticks, ct.byref(count)):
+            raise OSError("cannot read CPU counters")
+        return tuple(ticks)
+
+    def processes(self):
+        table = read("/bin/ps", "-Awwc", "-o", "pid=,pcpu=,rss=,comm=")
+        now = self.lib.mach_absolute_time()
+        elapsed = now - self.last_ticks
+        current, rows = {}, []
+        usage = Usage()
+        for line in table.splitlines():
+            fields = line.split(None, 3)
+            if len(fields) != 4 or not fields[0].isdigit() or not fields[2].isdigit():
+                continue
+            pid, cpu, rss, name = fields
+            pid, cpu = int(pid), float(cpu)
+            if pid == os.getpid():
+                continue
+            # Protected processes only expose ps's rolling CPU average and RSS.
+            fallback = self.usage(pid, RUSAGE_INFO_V0, ct.byref(usage)) != 0
+            if fallback:
+                memory = int(rss) * 1024
+            else:
+                memory = usage.footprint
+                key = (pid, usage.start)
+                current[key] = usage.user + usage.system
+                if elapsed and key in self.previous:
+                    cpu = 100 * (current[key] - self.previous[key]) / elapsed
+            name = name.rsplit("\\", 1)[-1]
+            rows.append(Process(pid, name, cpu, memory, fallback))
+        self.previous = current
+        self.last_ticks = now
+        return rows
+
+    def sample(self):
+        ticks = self.cpu_ticks()
+        vm = vm_stats()
+        now = time.monotonic()
+        elapsed = now - self.when
+        # The kernel's per-state counters wrap at 32 bits.
+        user, system, idle, nice = [(x - y) % 2**32 for x, y in zip(ticks, self.ticks)]
+        total = max(1, user + system + idle + nice)
+        # Exclude reclaimable file cache. Count compressed pages at their physical size.
+        ram = (
+            vm["Anonymous pages"] - vm["Pages purgeable"]
+            + vm["Pages wired down"] + vm["Pages occupied by compressor"]
+        )
+        swap_in = (vm["Swapins"] - self.vm["Swapins"]) / elapsed
+        swap_out = (vm["Swapouts"] - self.vm["Swapouts"]) / elapsed
+        self.ticks, self.vm, self.when = ticks, vm, now
+        pressure = sysctl("kern.memorystatus_vm_pressure_level", optional=True)
+        swap = re.search(r"used\s*=\s*([\d.]+)M", sysctl("vm.swapusage", optional=True))
+        disk = shutil.disk_usage("/System/Volumes/Data")
+        return Sample(
+            clock=time.strftime("%H:%M:%S"),
+            user=100 * (user + nice) / total, system=100 * system / total,
+            gpu=gpu_stats(), ram=max(0, min(self.capacity, ram)),
+            pressure=PRESSURE.get(pressure, "unknown"),
+            swap=float(swap[1]) * MIB if swap else None,
+            swap_in=swap_in, swap_out=swap_out,
+            disk_free=disk.free, disk_size=disk.total, processes=self.processes(),
+        )
+
+
+def project_name(directory):
+    home = Path.home()
+    if not directory.is_relative_to(home):
+        return ""
+    markers = (".git", "pyproject.toml", "package.json", "project.godot")
+    for folder in (directory, *directory.parents):
+        if folder == home:
+            break
+        if any((folder / marker).exists() for marker in markers):
+            return folder.name
+    return ""
+
+
+def process_labels(rows):
+    """Limit command-line inspection to visible runtimes. Never print raw arguments."""
+    runtime = r"python[\d.]*|node|ruby|godot|blender|ffmpeg|java|bun|deno"
+    ids = [str(p.pid) for p in rows if not p.rss and re.fullmatch(runtime, p.name, re.I)]
+    if not ids:
+        return {}
+    pids = ",".join(ids)
+    cwd = read("/usr/sbin/lsof", "-nPw", "-a", "-p", pids, "-d", "cwd", "-Fpn", optional=True)
+    projects, labels = {}, {}
+    pid = None
+    for line in cwd.splitlines():
+        if line.startswith("p"):
+            pid = line[1:]
+        elif line.startswith("n/") and pid in ids:
+            projects[pid] = project_name(Path(line[1:]))
+    args = read("/bin/ps", "-ww", "-p", pids, "-o", "pid=,args=", optional=True)
+    for line in args.splitlines():
+        fields = line.split(None, 1)
+        if len(fields) != 2 or fields[0] not in ids:
+            continue
+        pid, command = fields
+        script = re.search(r"(?:^|[\s/])([\w.-]+\.(?:py|gd|[cm]?js|ts|rb|blend))(?=\s|$)", command)
+        project = projects.get(pid, "")
+        if script and project:
+            labels[int(pid)] = f"{script[1]} ({project})"
+        else:
+            labels[int(pid)] = script[1] if script else project
+    return labels
+
+
+def memory(size):
+    if size is None:
+        return "n/a"
+    if size >= GIB:
+        return f"{size / GIB:.1f} GiB"
+    if size >= MIB:
+        return f"{size / MIB:.0f} MiB"
+    return f"{size / 1024:.0f} KiB"
+
+
+def fit(text, width):
+    """Clip to terminal columns and remove control characters from process names."""
+    out = []
+    for ch in text:
+        if not ch.isprintable():
+            continue
+        if not unicodedata.combining(ch):
+            width -= 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if width < 0:
+            return "".join(out[:-1]) + "…" if out else ""
+        out.append(ch)
+    return "".join(out)
+
+
+def metrics(sample, capacity, width, live):
+    bar_size = min(32, width - 55) if live and width >= 64 else 0
+
+    def meter(name, percent, first, second):
+        value = f"{percent:.1f}%" if percent is not None else "n/a"
+        left = f"{name:<4} {value:>9}   "
+        if bar_size and percent is not None:
+            filled = round(percent / 100 * bar_size)
+            left += "━" * filled + "─" * (bar_size - filled) + "   "
+        full = f"{left}{first:<17} {second}"
+        return full.rstrip() if len(full) <= width else left + first
+
+    yield meter("CPU", sample.user + sample.system,
+                f"{sample.user:.1f}% user", f"{sample.system:.1f}% system")
+    gpu = sample.gpu
+    render = f"{gpu['Renderer']}% renderer" if "Renderer" in gpu else ""
+    tiler = f"{gpu['Tiler']}% tiler" if "Tiler" in gpu else ""
+    yield meter("GPU", gpu.get("Device"), render, tiler)
+    yield meter("RAM", 100 * sample.ram / capacity,
+                f"{sample.ram / GIB:.1f} / {capacity / GIB:g} GiB", f"{sample.pressure} pressure")
+    yield meter("Disk", 100 * (1 - sample.disk_free / sample.disk_size),
+                f"{sample.disk_free / 1e9:.1f} GB free", f"{sample.disk_size / 1e9:.1f} GB total")
+
+    # Swap allocation grows on demand, so a percentage of allocated space is misleading.
+    left = f"Swap {memory(sample.swap):>9}   "
+    if bar_size:
+        left += " " * (bar_size + 3)
+    incoming = f"{sample.swap_in / MIB:.1f}"
+    outgoing = f"{sample.swap_out / MIB:.1f}"
+    rates = f"{incoming + ' MiB/s in':<18}{outgoing} MiB/s out"
+    if len(left + rates) > width:
+        rates = f"in {incoming} out {outgoing} MiB/s"
+    yield (left + rates)[:width]
+
+
+def dashboard(sampler, sample, order, limit, width, live=False, paused=False):
+    title = f"macload   {sampler.chip}   {sampler.cores} cores"
+    clock = ("PAUSED   " if paused else "") + sample.clock
+    if len(title) + len(clock) + 2 > width:
+        title = "macload"
+    yield title.ljust(width - len(clock)) + clock
+    yield ""
+    yield from metrics(sample, sampler.capacity, width, live)
+    yield ""
+    cpu = "CPU%↓" if live and order == "cpu" else "CPU%"
+    mem = "MEMORY↓" if live and order == "mem" else "MEMORY"
+    yield f"{'PID':>6}  {cpu:>6}  {mem:>10}  COMMAND"
+    rows = sorted(sample.processes, key=lambda p: p.cpu if order == "cpu" else p.memory,
+                  reverse=True)[:limit]
+    labels = process_labels(rows)
+    for proc in rows:
+        size = ("~" if proc.rss else "") + memory(proc.memory)
+        prefix = f"{proc.pid:6}  {proc.cpu:6.1f}  {size:>10}  "
+        label = labels.get(proc.pid)
+        name = f"{proc.name}  {label}" if label else proc.name
+        yield prefix + fit(name, width - len(prefix))
+    if live:
+        yield ""
+        pause = "resume" if paused else "pause"
+        keys = f"c CPU   m memory   space {pause}   q quit"
+        if width < len(keys):
+            keys = f"c CPU  m mem  space {pause}  q quit"
+        note = "~ RSS" if any(p.rss for p in rows) else ""
+        if note and len(keys) + len(note) + 2 <= width:
+            yield keys.ljust(width - len(note)) + note
+        else:
+            yield keys
+    elif any(p.rss for p in rows):
+        yield ""
+        yield "~ denotes RSS."
+
+
+def draw_bar(win, y, line, accent):
+    for glyph, style in (("━", accent), ("─", curses.A_DIM)):
+        if glyph in line:
+            win.chgat(y, line.index(glyph), line.count(glyph), style)
+
+
+def monitor(win, sampler, sample, args):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    accent = curses.A_BOLD
+    if curses.has_colors() and "NO_COLOR" not in os.environ:
+        try:
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_CYAN, -1)
+            accent = curses.color_pair(1) | curses.A_BOLD
+        except curses.error:
+            pass
+    order, paused = args.sort, False
+    deadline = time.monotonic() + args.interval
+    while True:
+        if not paused and time.monotonic() >= deadline:
+            deadline = time.monotonic() + args.interval
+            sample = sampler.sample()
+        height, width = win.getmaxyx()
+        width -= 1
+        win.erase()
+        if height < 12 or width < 38:
+            lines = ["Resize to 39x12 or press q to quit"]
+        else:
+            count = min(height - 11, args.lines)
+            lines = dashboard(sampler, sample, order, count, width, live=True, paused=paused)
+        for y, line in enumerate(lines):
+            try:
+                style = curses.A_BOLD if y == 0 else curses.A_NORMAL
+                if line.lstrip().startswith("PID "):
+                    style = accent
+                win.addstr(y, 0, line[:max(0, width)], style)
+                if line.startswith(("CPU ", "GPU ", "RAM ", "Disk ")):
+                    draw_bar(win, y, line, accent)
+            except curses.error:
+                pass  # A resize can invalidate the dimensions mid-frame.
+        win.refresh()
+        win.timeout(-1 if paused else max(50, int(1000 * (deadline - time.monotonic()))))
+        try:
+            key = win.getkey().lower()
+        except curses.error:
+            continue
+        if key in ("q", "\x1b"):
+            return
+        if key in ("c", "m"):
+            order = "cpu" if key == "c" else "mem"
+        elif key == " ":
+            paused = not paused
+            deadline = 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Keys     c  CPU     m  memory     space  pause/resume     q  quit\n\n"
+            "Process CPU is per core. Memory is the physical footprint or, for\n"
+            "restricted processes, resident size (~). RAM excludes file cache.\n"
+            "Redirecting output prints a single snapshot."
+        ),
+    )
+    parser.add_argument("--once", action="store_true", help="print one snapshot and exit")
+    parser.add_argument("-s", "--sort", choices=("cpu", "mem"), default="cpu",
+                        help="sort processes by CPU or memory (default: cpu)")
+    parser.add_argument("-n", "--lines", type=int, default=12, metavar="N",
+                        help="show up to N processes (default: 12)")
+    parser.add_argument("-i", "--interval", type=float, default=2, metavar="SEC",
+                        help="refresh every SEC seconds (default: 2)")
+    args = parser.parse_args()
+    if not 1 <= args.lines <= 200:
+        parser.error("--lines must be between 1 and 200")
+    if not 0.5 <= args.interval <= 3600:
+        parser.error("--interval must be between 0.5 and 3600 seconds")
+    if sys.platform != "darwin":
+        parser.error("macload requires macOS")
+    sampler = Sampler()
+    time.sleep(0.3)
+    sample = sampler.sample()
+    interactive = sys.stdin.isatty() and sys.stdout.isatty() and os.getenv("TERM") not in (None, "dumb")
+    if interactive and not args.once:
+        curses.wrapper(monitor, sampler, sample, args)
+    else:
+        width = max(38, shutil.get_terminal_size().columns) if sys.stdout.isatty() else 80
+        print("\n".join(dashboard(sampler, sample, args.sort, args.lines, width)), flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        pass
+    except (OSError, curses.error) as exc:
+        sys.exit(f"macload: {exc}")
